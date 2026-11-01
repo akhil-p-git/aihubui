@@ -21,9 +21,10 @@ A terminal client for the aihub web chat. URL defaults to http://127.0.0.1:8787,
 `aihub-web` systemd user service listens. It talks to the same HTTP API as the web page, so chats
 are shared with the browser and aihub's keys, model rules and 30-day retention apply.
 
-list:     j/k move  Enter open  n new chat  d delete  / search  m model  e intensity  Tab write  q quit
-message:  Enter send  Alt+Enter or Ctrl+J newline  Esc back (or stop a reply)  Ctrl+O model
-          Ctrl+E intensity  PgUp/PgDn scroll  Ctrl+C stop a reply, or quit when idle";
+Type a message and press Enter. Type / for commands:
+  /model [name]  /effort [level]  /new  /resume [search]  /delete  /retry  /help  /quit
+Keys: Alt+Enter or Ctrl+J newline  Esc stop a reply  Ctrl+O model  Ctrl+E intensity
+      PgUp/PgDn scroll  Ctrl+C stop a reply, or quit when idle";
 
 /// Everything the event loop reacts to. Replies to a message carry the generation of the send they
 /// belong to, so a late event from a stopped reply can never reach the next one.
@@ -32,7 +33,7 @@ enum Msg {
     Paste(String),
     Tick,
     Models(Result<Models, String>),
-    Chats(Result<Vec<Chat>, String>),
+    Chats(String, Result<Vec<Chat>, String>),
     Chat(String, Result<ChatDetail, String>),
     Event(u64, Event),
     StreamEnded(u64, Result<(), String>),
@@ -96,7 +97,8 @@ impl Runner {
                 Cmd::LoadChats(q) => {
                     let (c, tx) = (self.client.clone(), self.tx.clone());
                     tokio::spawn(async move {
-                        let _ = tx.send(Msg::Chats(text(c.chats(&q).await)));
+                        let r = text(c.chats(&q).await);
+                        let _ = tx.send(Msg::Chats(q, r));
                     });
                 }
                 Cmd::LoadChat(id) => self.load_chat(id, Duration::ZERO),
@@ -172,10 +174,7 @@ async fn event_loop(terminal: &mut DefaultTerminal, base: String) -> Result<()> 
         };
         let cmds = match msg {
             Msg::Key(k) => app.on_key(k),
-            Msg::Paste(s) => {
-                app.on_paste(&s);
-                vec![]
-            }
+            Msg::Paste(s) => app.on_paste(&s),
             Msg::Tick => {
                 app.tick = app.tick.wrapping_add(1);
                 vec![]
@@ -184,8 +183,8 @@ async fn event_loop(terminal: &mut DefaultTerminal, base: String) -> Result<()> 
                 app.apply_models(r);
                 vec![]
             }
-            Msg::Chats(r) => {
-                app.apply_chats(r);
+            Msg::Chats(q, r) => {
+                app.apply_chats(&q, r);
                 vec![]
             }
             Msg::Chat(id, r) => {

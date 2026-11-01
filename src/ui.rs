@@ -4,11 +4,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::api::{Message, ModelInfo};
-use crate::app::{App, Confirm, Conn, Focus, Overlay};
+use crate::app::{App, COMMANDS, Confirm, Conn, Overlay};
 use crate::wrap::wrap;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -121,28 +121,22 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Conn::Ready => {}
     }
 
-    let list_width = (area.width / 3).clamp(20, 36);
-    let [left, right] =
-        Layout::horizontal([Constraint::Length(list_width), Constraint::Min(10)]).areas(area);
-    render_list(frame, app, left);
-
-    let compose_h = compose_height(app, right.width.saturating_sub(2) as usize);
-    let [transcript, compose, status] = Layout::vertical([
+    let compose_h = compose_height(app, area.width.saturating_sub(2) as usize);
+    let [transcript, compose, footer] = Layout::vertical([
         Constraint::Min(3),
         Constraint::Length(compose_h),
         Constraint::Length(1),
     ])
-    .areas(right);
+    .areas(area);
     render_transcript(frame, app, transcript);
     render_compose(frame, app, compose);
-    render_status(frame, app, status);
+    render_footer(frame, app, footer);
+    render_menu(frame, app, transcript, compose);
     render_overlay(frame, app, area);
 }
 
-fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
-    let inner = area.width.saturating_sub(4) as usize;
-    let items: Vec<ListItem> = app
-        .chats
+fn chat_items(app: &App, inner: usize) -> Vec<ListItem<'static>> {
+    app.chats
         .iter()
         .map(|c| {
             ListItem::new(vec![
@@ -160,26 +154,7 @@ fn render_list(frame: &mut Frame, app: &mut App, area: Rect) {
                 ),
             ])
         })
-        .collect();
-    let title = if app.search.is_empty() {
-        format!(" Chats ({}) ", app.chats.len())
-    } else {
-        format!(
-            " Chats matching \"{}\" ({}) ",
-            truncate(&app.search, 12),
-            app.chats.len()
-        )
-    };
-    let focused = app.focus == Focus::List && app.overlay == Overlay::None;
-    let list = List::new(items)
-        .block(Block::bordered().title(title).border_style(if focused {
-            Style::new().fg(Color::Cyan)
-        } else {
-            DIM
-        }))
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol("> ");
-    frame.render_stateful_widget(list, area, &mut app.list);
+        .collect()
 }
 
 fn image_note(image: &serde_json::Value) -> String {
@@ -271,16 +246,12 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     if lines.is_empty() {
         lines.push(Line::styled(
-            "New chat. Type a message and press Enter.",
+            "New chat. Type a message and press Enter, or type / for commands.",
             DIM,
         ));
         if let Some(m) = app.current_model() {
             lines.push(Line::styled(
-                format!(
-                    "Using {} ({}). Ctrl+O changes the model.",
-                    m.name,
-                    tier_label(m)
-                ),
+                format!("Using {} ({}). /model changes it.", m.name, tier_label(m)),
                 DIM,
             ));
         }
@@ -320,36 +291,18 @@ fn compose_height(app: &App, inner_width: usize) -> u16 {
     let lines = if app.input.is_empty() {
         1
     } else {
-        input_lines(app, inner_width.saturating_sub(0)).len()
+        input_lines(app, inner_width).len()
     };
     lines.clamp(1, 6) as u16 + 2
 }
 
 fn render_compose(frame: &mut Frame, app: &App, area: Rect) {
-    let mut title = vec![Span::raw(" ")];
-    match app.current_model() {
-        Some(m) => {
-            title.push(Span::raw(m.name.clone()));
-            title.push(Span::raw(" "));
-            title.push(Span::styled(format!("[{}]", tier_label(m)), tier_style(m)));
-            if let Some(e) = app.effective_effort() {
-                title.push(Span::styled(format!(" intensity {e}"), DIM));
-            }
-        }
-        None => title.push(Span::styled(
-            "no model available",
-            Style::new().fg(Color::Red),
-        )),
-    }
-    title.push(Span::raw(" "));
-    let focused = app.focus == Focus::Compose && app.overlay == Overlay::None;
-    let block = Block::bordered()
-        .title(Line::from(title))
-        .border_style(if focused {
-            Style::new().fg(Color::Cyan)
-        } else {
-            DIM
-        });
+    let focused = app.overlay == Overlay::None;
+    let block = Block::bordered().border_style(if focused {
+        Style::new().fg(Color::Cyan)
+    } else {
+        DIM
+    });
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
 
@@ -357,7 +310,7 @@ fn render_compose(frame: &mut Frame, app: &App, area: Rect) {
         let hint = if app.stream.is_some() {
             "reply in progress: Esc stops it"
         } else {
-            "Type a message"
+            "Type a message, or / for commands"
         };
         frame.render_widget(Paragraph::new(Line::styled(hint, DIM)).block(block), area);
         if focused {
@@ -383,29 +336,90 @@ fn render_compose(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn render_status(frame: &mut Frame, app: &App, area: Rect) {
-    let line = if let Some(status) = &app.status {
+/// The model, its tier and its intensity: what the next message will be sent with.
+fn model_spans(app: &App) -> Vec<Span<'static>> {
+    match app.current_model() {
+        Some(m) => {
+            let mut spans = vec![
+                Span::raw(m.name.clone()),
+                Span::raw(" "),
+                Span::styled(format!("[{}]", tier_label(m)), tier_style(m)),
+            ];
+            if let Some(e) = app.effective_effort() {
+                spans.push(Span::styled(format!(" intensity {e}"), DIM));
+            }
+            spans
+        }
+        None => vec![Span::styled(
+            "no model available",
+            Style::new().fg(Color::Red),
+        )],
+    }
+}
+
+fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    if let Some(status) = &app.status {
         let style = if status.is_error {
             Style::new().fg(Color::Red)
         } else {
             Style::new().fg(Color::Yellow)
         };
-        Line::styled(truncate(&status.text, area.width as usize), style)
+        let line = Line::styled(truncate(&status.text, area.width as usize), style);
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
+    let hints = if app.stream.is_some() {
+        "reply in progress   Esc stop   PgUp/PgDn scroll"
+    } else if !app.menu_matches().is_empty() {
+        "Up/Down choose   Tab complete   Enter run   Esc close"
     } else {
-        let hints = match (app.focus, app.stream.is_some()) {
-            (_, true) if app.focus == Focus::Compose => {
-                "reply in progress   Esc stop   PgUp/PgDn scroll"
-            }
-            (Focus::List, _) => {
-                "j/k move  Enter open  n new  d delete  / search  m model  e intensity  Tab write  q quit"
-            }
-            (Focus::Compose, _) => {
-                "Enter send  Alt+Enter newline  Esc back  Ctrl+O model  Ctrl+E intensity  PgUp/PgDn scroll"
-            }
-        };
-        Line::styled(truncate(hints, area.width as usize), DIM)
+        "/ for commands   Enter send   Alt+Enter newline   PgUp/PgDn scroll"
     };
-    frame.render_widget(Paragraph::new(line), area);
+    let model = model_spans(app);
+    let model_w: usize = model.iter().map(|s| s.content.width()).sum();
+    let [left, right] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length((model_w as u16).min(area.width)),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(Line::styled(truncate(hints, left.width as usize), DIM)),
+        left,
+    );
+    frame.render_widget(Paragraph::new(Line::from(model)), right);
+}
+
+/// The slash-command menu, drawn over the bottom of the conversation, just above the message box.
+fn render_menu(frame: &mut Frame, app: &App, transcript: Rect, compose: Rect) {
+    let matches = app.menu_matches();
+    if matches.is_empty() {
+        return;
+    }
+    let room = compose.y.saturating_sub(transcript.y);
+    let height = (matches.len() as u16 + 2).min(room);
+    if height < 3 {
+        return;
+    }
+    let popup = Rect::new(compose.x, compose.y - height, compose.width, height);
+    frame.render_widget(Clear, popup);
+    let inner_w = popup.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem> = matches
+        .iter()
+        .map(|c| {
+            let usage = format!("{:<18}", c.usage);
+            let about = truncate(c.about, inner_w.saturating_sub(usage.width()));
+            ListItem::new(Line::from(vec![
+                Span::styled(usage, Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(about, DIM),
+            ]))
+        })
+        .collect();
+    let mut state =
+        ListState::default().with_selected(Some(app.menu_cursor.min(matches.len() - 1)));
+    let list = List::new(items)
+        .block(Block::bordered().title(" Commands ").border_style(DIM))
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(list, popup, &mut state);
 }
 
 fn render_overlay(frame: &mut Frame, app: &App, area: Rect) {
@@ -435,7 +449,7 @@ fn render_overlay(frame: &mut Frame, app: &App, area: Rect) {
                     ]))
                 })
                 .collect();
-            let mut state = ratatui::widgets::ListState::default().with_selected(Some(*cursor));
+            let mut state = ListState::default().with_selected(Some(*cursor));
             let list = List::new(items)
                 .block(Block::bordered().title(" Model (Enter pick, Esc close) "))
                 .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
@@ -510,20 +524,98 @@ fn render_overlay(frame: &mut Frame, app: &App, area: Rect) {
                 popup,
             );
         }
-        Overlay::Search(input) => {
-            let popup = centered(area, 60.min(area.width.saturating_sub(4)), 3);
-            frame.render_widget(Clear, popup);
-            frame.render_widget(
-                Paragraph::new(input.clone())
-                    .block(Block::bordered().title(" Search chats (Enter apply, Esc cancel) ")),
-                popup,
-            );
-            let col = (input.width() as u16).min(popup.width.saturating_sub(3));
-            frame.set_cursor_position(Position::new(popup.x + 1 + col, popup.y + 1));
-        }
+        Overlay::Resume => render_resume(frame, app, area),
+        Overlay::Help => render_help(frame, area),
     }
 }
 
+fn render_resume(frame: &mut Frame, app: &App, area: Rect) {
+    let popup = centered(
+        area,
+        90.min(area.width.saturating_sub(2)),
+        (app.chats.len() as u16 * 2 + 4).max(8),
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .title(format!(" Resume a chat ({}) ", app.chats.len()))
+        .title_bottom(" type to search   Up/Down move   Enter open   Esc close ");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 2 {
+        return;
+    }
+    let [query, rows] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("search: ", DIM),
+            Span::raw(app.search.clone()),
+        ])),
+        query,
+    );
+    let col = (8 + app.search.width()).min(query.width.saturating_sub(1) as usize) as u16;
+    frame.set_cursor_position(Position::new(query.x + col, query.y));
+
+    if app.chats.is_empty() {
+        let text = if app.search.is_empty() {
+            "No chats yet.".to_string()
+        } else {
+            format!("No chats match \"{}\".", truncate(&app.search, 40))
+        };
+        frame.render_widget(Paragraph::new(Line::styled(text, DIM)), rows);
+        return;
+    }
+    let items = chat_items(app, rows.width.saturating_sub(2) as usize);
+    let mut state = ListState::default().with_selected(app.list.selected());
+    let list = List::new(items)
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(list, rows, &mut state);
+}
+
+fn render_help(frame: &mut Frame, area: Rect) {
+    let mut lines = vec![Line::styled(
+        "Commands",
+        Style::new().add_modifier(Modifier::BOLD),
+    )];
+    for c in COMMANDS {
+        let also = if c.aliases.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = c.aliases.iter().map(|a| format!("/{a}")).collect();
+            format!(" (also {})", names.join(", "))
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {:<18}", c.usage),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!("{}{also}", c.about)),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "Keys",
+        Style::new().add_modifier(Modifier::BOLD),
+    ));
+    for row in [
+        "  Enter send                 Alt+Enter or Ctrl+J newline",
+        "  Ctrl+O model               Ctrl+E intensity",
+        "  Esc stop a reply           Ctrl+C stop a reply, or quit when idle",
+        "  PgUp / PgDn scroll         Ctrl+W delete a word, Ctrl+U clear the box",
+        "  Start a message with // to send a leading slash.",
+    ] {
+        lines.push(Line::raw(row));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled("Esc closes this", DIM));
+    let height = lines.len() as u16 + 2;
+    let popup = centered(area, 82.min(area.width.saturating_sub(2)), height);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(" aihubui help ")),
+        popup,
+    );
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,6 +714,13 @@ mod tests {
         a.on_key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
+    fn type_line(a: &mut App, line: &str) {
+        for c in line.chars() {
+            press(a, KeyCode::Char(c));
+        }
+        press(a, KeyCode::Enter);
+    }
+
     #[test]
     fn ages_use_the_largest_unit() {
         assert_eq!(format_age(10_000, 10_000), "now");
@@ -657,18 +756,21 @@ mod tests {
     }
 
     #[test]
-    fn ready_screen_shows_chats_model_and_hints() {
+    fn ready_screen_is_one_conversation_with_the_model_in_the_footer() {
         let mut a = app();
         let screen = draw(&mut a, 110, 24);
-        assert!(screen.contains("Chats (2)"), "{screen}");
-        assert!(screen.contains("Eagle and squirrel"), "{screen}");
-        assert!(screen.contains("qwen3:8b · 3h"), "{screen}");
         assert!(screen.contains("New chat"), "{screen}");
         assert!(
-            screen.contains("qwen3:8b [local] intensity high"),
+            screen.contains("Type a message, or / for commands"),
             "{screen}"
         );
-        assert!(screen.contains("Enter open"), "{screen}");
+        assert!(screen.contains("/ for commands   Enter send"), "{screen}");
+        assert!(!screen.contains("Chats ("), "there is no sidebar: {screen}");
+        let footer = screen.lines().last().unwrap().trim_end();
+        assert!(
+            footer.ends_with("qwen3:8b [local] intensity high"),
+            "{footer:?}"
+        );
     }
 
     #[test]
@@ -700,7 +802,6 @@ mod tests {
         let mut a = app();
         a.stream = Some(Streaming::default());
         a.pending_user = Some("hello".into());
-        a.focus = Focus::Compose;
         let waiting = draw(&mut a, 110, 24);
         assert!(waiting.contains("waiting for the model"), "{waiting}");
         assert!(waiting.contains("hello"), "{waiting}");
@@ -743,7 +844,6 @@ mod tests {
     #[test]
     fn long_input_grows_the_box_up_to_six_lines_and_shows_the_tail() {
         let mut a = app();
-        a.focus = Focus::Compose;
         a.input = (0..20)
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
@@ -759,7 +859,7 @@ mod tests {
     #[test]
     fn model_picker_marks_tiers_and_explains_unavailable_models() {
         let mut a = app();
-        press(&mut a, KeyCode::Char('m'));
+        type_line(&mut a, "/model");
         let screen = draw(&mut a, 100, 24);
         assert!(screen.contains("Model (Enter pick, Esc close)"), "{screen}");
         assert!(screen.contains("* qwen3:8b"), "{screen}");
@@ -775,7 +875,8 @@ mod tests {
     #[test]
     fn confirmations_say_what_will_happen() {
         let mut a = app();
-        press(&mut a, KeyCode::Char('d'));
+        a.current = Some(chat("c1", "Eagle and squirrel", "ollama/qwen3:8b"));
+        type_line(&mut a, "/delete");
         let screen = draw(&mut a, 100, 24);
         assert!(
             screen.contains("Delete \"Eagle and squirrel\"?"),
@@ -784,7 +885,6 @@ mod tests {
         assert!(screen.contains("y yes"), "{screen}");
         press(&mut a, KeyCode::Char('n'));
 
-        a.focus = Focus::Compose;
         a.model = Some("anthropic/opus".into());
         a.input = "hi".into();
         press(&mut a, KeyCode::Enter);
@@ -796,23 +896,81 @@ mod tests {
     }
 
     #[test]
-    fn search_box_shows_what_was_typed() {
+    fn the_resume_picker_lists_chats_and_shows_the_search() {
         let mut a = app();
-        press(&mut a, KeyCode::Char('/'));
+        type_line(&mut a, "/resume");
+        let screen = draw(&mut a, 100, 24);
+        assert!(screen.contains("Resume a chat (2)"), "{screen}");
+        assert!(screen.contains("> Eagle and squirrel"), "{screen}");
+        assert!(screen.contains("qwen3:8b · 3h"), "{screen}");
+        assert!(screen.contains("zimage · 3h"), "{screen}");
+        assert!(screen.contains("search:"), "{screen}");
+        assert!(screen.contains("Enter open"), "{screen}");
+
         for c in "eagle".chars() {
             press(&mut a, KeyCode::Char(c));
         }
+        a.chats.clear();
         let screen = draw(&mut a, 100, 24);
-        assert!(screen.contains("Search chats"), "{screen}");
-        assert!(screen.contains("eagle"), "{screen}");
-        press(&mut a, KeyCode::Enter);
-        assert!(draw(&mut a, 100, 24).contains("Chats matching \"eagle\""));
+        assert!(screen.contains("search: eagle"), "{screen}");
+        assert!(screen.contains("No chats match \"eagle\""), "{screen}");
+    }
+
+    #[test]
+    fn typing_a_slash_shows_the_command_menu_above_the_box() {
+        let mut a = app();
+        press(&mut a, KeyCode::Char('/'));
+        let screen = draw(&mut a, 100, 24);
+        for usage in [
+            "/model [name]",
+            "/effort [level]",
+            "/resume [search]",
+            "/quit",
+        ] {
+            assert!(screen.contains(usage), "{usage}: {screen}");
+        }
+        assert!(screen.contains("Commands"), "{screen}");
+        assert!(screen.contains("Tab complete"), "{screen}");
+        let lines: Vec<&str> = screen.lines().collect();
+        let menu_row = lines.iter().position(|l| l.contains("/quit")).unwrap();
+        let box_row = lines
+            .iter()
+            .position(|l| l.contains("└") && l.contains("┘"))
+            .unwrap();
+        assert!(
+            menu_row < box_row,
+            "the menu sits above the message box: {screen}"
+        );
+
+        press(&mut a, KeyCode::Char('r'));
+        press(&mut a, KeyCode::Char('e'));
+        let screen = draw(&mut a, 100, 24);
+        assert!(screen.contains("/resume [search]"), "{screen}");
+        assert!(screen.contains("/retry"), "{screen}");
+        assert!(!screen.contains("/model [name]"), "{screen}");
+        assert!(!screen.contains("/quit"), "{screen}");
+    }
+
+    #[test]
+    fn help_lists_every_command_with_its_aliases_and_the_keys() {
+        let mut a = app();
+        type_line(&mut a, "/help");
+        let screen = draw(&mut a, 100, 30);
+        for c in COMMANDS {
+            assert!(screen.contains(c.usage), "{}: {screen}", c.usage);
+        }
+        assert!(screen.contains("(also /clear)"), "{screen}");
+        assert!(
+            screen.contains("(also /intensity)"),
+            "a long description must not push the alias off the box: {screen}"
+        );
+        assert!(screen.contains("Alt+Enter"), "{screen}");
+        assert!(screen.contains("Start a message with //"), "{screen}");
     }
 
     #[test]
     fn status_line_shows_errors() {
         let mut a = app();
-        a.focus = Focus::Compose;
         a.model = Some("openrouter/free-one".into());
         a.input = "hi".into();
         press(&mut a, KeyCode::Enter);
@@ -830,12 +988,22 @@ mod tests {
                 think_chars: 1,
             });
             draw(&mut a, w, h);
-            press(&mut a, KeyCode::Char('m'));
+            press(&mut a, KeyCode::Char('/'));
             draw(&mut a, w, h);
             press(&mut a, KeyCode::Esc);
-            press(&mut a, KeyCode::Char('d'));
+            a.input.clear();
+            type_line(&mut a, "/model");
             draw(&mut a, w, h);
-            a.overlay = Overlay::Search("q".repeat(100));
+            press(&mut a, KeyCode::Esc);
+            type_line(&mut a, "/resume");
+            a.search = "q".repeat(100);
+            draw(&mut a, w, h);
+            press(&mut a, KeyCode::Esc);
+            type_line(&mut a, "/help");
+            draw(&mut a, w, h);
+            press(&mut a, KeyCode::Esc);
+            a.current = Some(chat("c1", "t".repeat(100).as_str(), "m"));
+            type_line(&mut a, "/delete");
             draw(&mut a, w, h);
             a.conn = Conn::Failed("e".repeat(300));
             draw(&mut a, w, h);
